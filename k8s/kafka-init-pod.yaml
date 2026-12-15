@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  annotations:
+    kompose.cmd: kompose convert -f docker-compose-k8s.yml -o k8s/
+    kompose.version: 1.38.0 (HEAD)
+  labels:
+    io.kompose.service: kafka-init
+  name: kafka-init
+spec:
+  containers:
+    - args:
+        - |2
+          set -e
+          kafka-topics --bootstrap-server kafka-broker:9092 --create --if-not-exists --topic TransactionSaved --partitions 1 --replication-factor 1
+          kafka-topics --bootstrap-server kafka-broker:9092 --create --if-not-exists --topic BalanceChanged --partitions 1 --replication-factor 1
+          echo 'Topics created successfully'
+      command:
+        - /bin/sh
+        - -c
+      image: confluentinc/cp-kafka:7.7.1
+      name: book-kafka-init
+  restartPolicy: OnFailure

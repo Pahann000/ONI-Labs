@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    kompose.cmd: kompose convert -f docker-compose-k8s.yml -o k8s/
+    kompose.version: 1.38.0 (HEAD)
+  labels:
+    io.kompose.service: auth
+  name: auth
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      io.kompose.service: auth
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      annotations:
+        kompose.cmd: kompose convert -f docker-compose-k8s.yml -o k8s/
+        kompose.version: 1.38.0 (HEAD)
+      labels:
+        io.kompose.service: auth
+    spec:
+      containers:
+        - env:
+            - name: ACCOUNT_URL
+              value: http://account:9000
+            - name: HTTP_HOST
+              value: auth
+            - name: HTTP_PORT
+              value: "9001"
+            - name: HTTP_PREFIX
+              value: /api/auth
+            - name: HTTP_VERSION
+              value: "1"
+            - name: JWT_ACCESS_EXP
+              value: 1h
+            - name: JWT_ACCESS_SECRET
+              value: demo-access-only-replace-before-use
+            - name: JWT_ALG
+              value: HS256
+            - name: JWT_REFRESH_EXP
+              value: 24h
+            - name: JWT_REFRESH_SECRET
+              value: demo-refresh-only-replace-before-use
+            - name: NODE_ENV
+              value: local
+            - name: REDIS_HOST
+              value: redis
+            - name: REDIS_PASSWORD
+              value: demo-redis-oni
+            - name: REDIS_PORT
+              value: "6379"
+            - name: SERVICE_NAME
+              value: auth
+          image: oni-course/auth:oni-local
+          imagePullPolicy: IfNotPresent
+          name: auth
+          readinessProbe:
+            httpGet:
+              path: /api/auth/docs-json
+              port: 9001
+            periodSeconds: 3
+            timeoutSeconds: 2
+          ports:
+            - containerPort: 9001
+              protocol: TCP
+          volumeMounts:
+            - mountPath: /app/src
+              name: auth-cm0
+      restartPolicy: Always
+      volumes:
+        - configMap:
+            name: auth-cm0
+          name: auth-cm0

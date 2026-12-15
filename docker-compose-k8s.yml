@@ -1,0 +1,381 @@
+name: oni
+
+services:
+  postgres:
+    image: postgres
+    container_name: book-dbs
+    environment:
+      POSTGRES_USER: "postgres"
+      POSTGRES_PASSWORD: demo-pg-oni
+      POSTGRES_DB: "postgres"
+    ports:
+      - "5433:5432"
+      - "5432:5432"
+    volumes:
+      - ./volumes/postgres:/var/lib/postgresql/
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # Kafka
+  zookeeper:
+    image: confluentinc/cp-zookeeper:latest
+    container_name: book-kafka-zookeeper
+    platform: linux/amd64
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "22181:2181"
+      - "2181:2181" 
+    restart: unless-stopped
+
+  kafka-broker:
+    image: confluentinc/cp-kafka:7.7.1
+    container_name: book-kafka
+    platform: linux/amd64
+    environment:
+      # Задаем ID брокера вместо NODE_ID
+      KAFKA_BROKER_ID: 1
+
+      # Связь со старым ZooKeeper
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+
+      # Слушаем 9092 внутри сети Docker и 29092 для внешнего мира (localhost)
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-broker:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      # Настройки для корректной работы одной реплики (локальная разработка)
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: 1
+      
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+    depends_on: [zookeeper]
+    ports:
+      - "29092:29092"
+      - "9092:9092"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+        "kafka-topics --bootstrap-server localhost:29092 --list >/dev/null 2>&1"
+        ]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.7.1
+    container_name: book-kafka-init
+    platform: linux/amd64
+    depends_on:
+      kafka-broker:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      "
+      set -e
+      kafka-topics --bootstrap-server kafka-broker:9092 --create --if-not-exists --topic TransactionSaved --partitions 1 --replication-factor 1
+      kafka-topics --bootstrap-server kafka-broker:9092 --create --if-not-exists --topic BalanceChanged --partitions 1 --replication-factor 1
+      echo 'Topics created successfully'
+      "
+    restart: "no"
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: book-kafka-ui
+    platform: linux/amd64
+    environment:
+      - KAFKA_CLUSTERS_0_NAME=local
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka-broker:9092
+      - KAFKA_CLUSTERS_0_ZOOKEEPER=zookeeper:2181
+    depends_on:
+      kafka-broker:
+        condition: service_healthy
+    ports: ["29093:8080"]
+    restart: unless-stopped
+
+  # Redis
+  redis:
+    container_name: book-redis
+    image: redis:7.2
+    platform: linux/amd64
+    command: redis-server --requirepass demo-redis-oni
+    ports:
+      - 6379:6379
+
+  redis-commander:
+    container_name: book-redis-commander
+    image: rediscommander/redis-commander:latest
+    platform: linux/amd64
+    restart: always
+    environment:
+      REDIS_HOSTS: redis
+      REDIS_HOST: redis
+      REDIS_PORT: redis:6379
+      REDIS_PASSWORD: demo-redis-oni
+    ports: ["29094:8081"]
+
+  account:
+    image: oni-course/account:oni-local
+    build:
+      context: ./account
+      dockerfile: Dockerfile
+    environment:
+      ### BASE
+      SERVICE_NAME: "account"
+      NODE_ENV: "local"
+
+      ### HTTP
+      HTTP_PORT: "9000"
+      HTTP_HOST: "account"
+      HTTP_PREFIX: "/api/account"
+      HTTP_VERSION: "1"
+
+      ### DATABASE
+      DB_TYPE: "postgres"
+      DB_HOST: "postgres"
+      DB_PORT: "5432"
+      DB_DATABASE: "account-db"
+      DB_USERNAME: "postgres"
+      DB_PASSWORD: demo-pg-oni
+      DB_LOGGING: "false"
+      DB_ENTITIES: "dist/**/*.entity.js"
+      DB_MIGRATIONS: "dist/module/database/migrations/*.js"
+      DB_MIGRATIONS_RUN: "false"
+      DB_MIGRATIONS_TABLE_NAME: "migrations"
+
+      ### REDIS
+      REDIS_HOST: "redis"
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: demo-redis-oni
+
+      ### KAFKA
+      KAFKA_CLIENT_ID: "account"
+      KAFKA_CONSUMER_GROUP_ID: "account-consumer"
+      KAFKA_CLIENT_BROKERS: "kafka-broker:9092"
+      KAFKAJS_NO_PARTITIONER_WARNING: "1"
+    ports: ["9000:9000"]
+    volumes:
+      - ./account/src:/app/src
+    depends_on:
+      account_migration:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    links:
+      - postgres
+      - kafka-broker
+      - redis
+    restart: unless-stopped
+
+  transaction:
+    image: oni-course/transaction:oni-local
+    build:
+      context: ./transaction
+      dockerfile: Dockerfile
+    container_name: transaction
+    environment:
+      ### BASE
+      SERVICE_NAME: "transaction"
+      NODE_ENV: "local"
+
+      ### HTTP
+      HTTP_PORT: "9002"
+      HTTP_HOST: "transaction"
+      HTTP_PREFIX: "/api/transaction"
+      HTTP_VERSION: "1"
+
+      ### DATABASE
+      DB_TYPE: "postgres"
+      DB_HOST: "postgres"
+      DB_PORT: "5432"
+      DB_DATABASE: "transaction-db"
+      DB_USERNAME: "postgres"
+      DB_PASSWORD: demo-pg-oni
+      DB_LOGGING: "false"
+      DB_ENTITIES: "dist/**/*.entity.js"
+      DB_MIGRATIONS: "dist/module/database/migrations/*.js"
+      DB_MIGRATIONS_DIR: "src/module/database/migrations"
+      DB_MIGRATIONS_RUN: "false"
+      DB_MIGRATIONS_TABLE_NAME: "migrations"
+
+      ### ACCOUNT
+      ACCOUNT_URL: "http://account:9000/api/account"
+
+      ### KAFKA
+      KAFKA_CLIENT_ID: "transaction"
+      KAFKA_CONSUMER_GROUP_ID: "transaction-consumer"
+      KAFKA_CLIENT_BROKERS: "kafka-broker:9092"
+      KAFKAJS_NO_PARTITIONER_WARNING: "1"
+    ports: ["9002:9002"]
+    volumes:
+      - ./transaction/src:/app/src
+    depends_on:
+      transaction_migration:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    links:
+      - postgres
+      - kafka-broker
+    restart: unless-stopped
+
+  transaction_migration:
+    image: oni-course/transaction_migration:oni-local
+    build:
+      context: ./transaction
+      dockerfile: Dockerfile.migration
+    container_name: transaction_migration
+    environment:
+      ### BASE
+      SERVICE_NAME: "transaction"
+      NODE_ENV: "local"
+
+      ### HTTP
+      HTTP_PORT: "9002"
+      HTTP_HOST: "transaction"
+      HTTP_PREFIX: "/api/transaction"
+      HTTP_VERSION: "1"
+
+      ### DATABASE
+      DB_TYPE: "postgres"
+      DB_HOST: "postgres"
+      DB_PORT: "5432"
+      DB_DATABASE: "transaction-db"
+      DB_USERNAME: "postgres"
+      DB_PASSWORD: demo-pg-oni
+      DB_LOGGING: "false"
+      DB_ENTITIES: "dist/**/*.entity.js"
+      DB_MIGRATIONS: "dist/module/database/migrations/*.js"
+      DB_MIGRATIONS_DIR: "src/module/database/migrations"
+      DB_MIGRATIONS_RUN: "true"
+      DB_MIGRATIONS_TABLE_NAME: "migrations"
+
+      ### ACCOUNT
+      ACCOUNT_URL: "http://account:9000/api/account"
+
+      ### KAFKA
+      KAFKA_CLIENT_ID: "transaction"
+      KAFKA_CONSUMER_GROUP_ID: "transaction-consumer"
+      KAFKA_CLIENT_BROKERS: "kafka-broker:9092"
+      KAFKAJS_NO_PARTITIONER_WARNING: "1"
+    volumes:
+      - ./transaction/src:/app/src
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    links:
+      - postgres
+    restart: on-failure
+
+  account_migration:
+    image: oni-course/account_migration:oni-local
+    build:
+      context: ./account
+      dockerfile: Dockerfile.migration
+    container_name: account_migration
+    environment:
+      ### BASE
+      SERVICE_NAME: "account"
+      NODE_ENV: "local"
+
+      ### HTTP
+      HTTP_PORT: "9000"
+      HTTP_HOST: "account"
+      HTTP_PREFIX: "/api/account"
+      HTTP_VERSION: "1"
+
+      ### DATABASE
+      DB_TYPE: "postgres"
+      DB_HOST: "postgres"
+      DB_PORT: "5432"
+      DB_DATABASE: "account-db"
+      DB_USERNAME: "postgres"
+      DB_PASSWORD: demo-pg-oni
+      DB_LOGGING: "false"
+      DB_ENTITIES: "dist/**/*.entity.js"
+      DB_MIGRATIONS: "dist/module/database/migrations/*.js"
+      DB_MIGRATIONS_RUN: "true"
+      DB_MIGRATIONS_TABLE_NAME: "migrations"
+
+      ### REDIS
+      REDIS_HOST: "redis"
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: demo-redis-oni
+
+      ### KAFKA
+      KAFKA_CLIENT_ID: "account"
+      KAFKA_CONSUMER_GROUP_ID: "account-consumer"
+      KAFKA_CLIENT_BROKERS: "kafka-broker:9092"
+      KAFKAJS_NO_PARTITIONER_WARNING: "1"
+    volumes:
+      - ./account/src:/app/src
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    links:
+      - postgres
+    restart: on-failure
+
+  auth:
+    image: oni-course/auth:oni-local
+    build:
+      context: ./auth
+      dockerfile: Dockerfile
+    container_name: auth
+    environment:
+      ### Базовые настройки
+      SERVICE_NAME: "auth"
+      NODE_ENV: "local"
+      ACCOUNT_URL: "http://account:9000"
+
+      ### HTTP
+      HTTP_PORT: "9001"
+      HTTP_HOST: "auth"
+      HTTP_PREFIX: "/api/auth"
+      HTTP_VERSION: "1"
+
+      ### JWT опции
+      JWT_ALG: "HS256"
+      JWT_ACCESS_SECRET: demo-access-only-replace-before-use
+      JWT_ACCESS_EXP: "1h"
+      JWT_REFRESH_SECRET: demo-refresh-only-replace-before-use
+      JWT_REFRESH_EXP: "24h"
+
+      ### Redis
+      REDIS_HOST: "redis"
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: demo-redis-oni
+    ports: ["9001:9001"]
+    volumes:
+      - ./auth/src:/app/src
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    links:
+      - postgres
+      - kafka-broker
+
+volumes:
+  redis_data:
+    driver: local

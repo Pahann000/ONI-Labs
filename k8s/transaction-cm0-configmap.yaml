@@ -1,0 +1,106 @@
+apiVersion: v1
+data:
+  app.controller.spec.ts: |
+    import { Test, TestingModule } from '@nestjs/testing';
+    import { AppController } from './app.controller.js';
+    import { AppService } from './app.service.js';
+
+    describe('AppController', () => {
+      let appController: AppController;
+
+      beforeEach(async () => {
+        const app: TestingModule = await Test.createTestingModule({
+          controllers: [AppController],
+          providers: [AppService],
+        }).compile();
+
+        appController = app.get<AppController>(AppController);
+      });
+
+      describe('root', () => {
+        it('should return "Hello World!"', () => {
+          expect(appController.getHello()).toBe('Hello World!');
+        });
+      });
+    });
+  app.controller.ts: |
+    import { Controller, Get } from '@nestjs/common';
+    import { AppService } from './app.service.js';
+
+    @Controller()
+    export class AppController {
+      constructor(private readonly appService: AppService) {}
+
+      @Get()
+      getHello(): string {
+        return this.appService.getHello();
+      }
+    }
+  app.module.ts: |
+    import { Module } from '@nestjs/common';
+    import { AppController } from './app.controller.js';
+    import { AppService } from './app.service.js';
+    import { ConfigModule } from '@nestjs/config';
+    import { DatabaseModule } from './module/database/database.module.js';
+    import { InternalAccountModule } from './internal/account/account.module.js';
+    import { TransactionModule } from './module/transaction/transaction.module.js';
+
+    @Module({
+      imports: [
+        ConfigModule.forRoot(),
+        DatabaseModule,
+        InternalAccountModule,
+        TransactionModule,
+      ],
+      controllers: [AppController],
+      providers: [AppService],
+    })
+    export class AppModule {}
+  app.service.ts: |
+    import { Injectable } from '@nestjs/common';
+
+    @Injectable()
+    export class AppService {
+      getHello(): string {
+        return 'Hello World!';
+      }
+    }
+  main.ts: |
+    import { NestFactory } from '@nestjs/core';
+    import { AppModule } from './app.module.js';
+    import { ConfigService } from '@nestjs/config';
+    import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+    import { MicroserviceOptions } from '@nestjs/microservices';
+    import { kafkaOptionsFactory } from './config/kafka/kafka.config.js';
+
+    async function bootstrap() {
+      const app = await NestFactory.create(AppModule);
+      const config = app.get(ConfigService);
+
+      app.setGlobalPrefix(config.get('HTTP_PREFIX') ?? '/api/transaction');
+
+      //установка соединения с Kafka
+      app.connectMicroservice<MicroserviceOptions>(kafkaOptionsFactory());
+
+      //настройка Swagger
+      const configSwagger = new DocumentBuilder()
+        .setTitle(`${config.get('SERVICE_NAME')} microservice`)
+        .setDescription('API Documentation')
+        .addServer(
+          `http://${config.get('HTTP_HOST')}:${config.get('HTTP_PORT')}${config.get('HTTP_PREFIX')}`,
+        )
+        .build();
+
+      const document = SwaggerModule.createDocument(app, configSwagger);
+
+      SwaggerModule.setup(`${config.get('HTTP_PREFIX')}/docs`, app, document);
+      //подписка на брокер сообщений
+      await app.startAllMicroservices();
+      await app.listen(config.get('HTTP_PORT') ?? 9002);
+    }
+    await bootstrap();
+kind: ConfigMap
+metadata:
+  labels:
+    io.kompose.service: transaction
+  name: transaction-cm0
